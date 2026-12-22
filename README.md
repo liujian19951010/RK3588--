@@ -92,3 +92,7 @@ Rockchip MPP (`librockchip_mpp.so`)、`librga` (`rga/im2d.h`)、gcc。
 
 - 480/416 模型由 RKNN Model Zoo 官方 `yolov8n.onnx` 改输入尺寸后使用 `coco_subset_20` 量化得到。
 - 详细优化过程、基准数据和性能取舍见 [OPTIMIZATION_NOTES.md](OPTIMIZATION_NOTES.md)。
+## 额外 USB 相机读取测试
+
+主程序新增 `--extra_cams auto` / `--extra_cam_fps 30`：用一个线程通过 MppCamera 读取额外相机并每2秒打印 `[额外相机]` 帧率。`run_http.sh` 已默认 `--extra_cams auto`。当前接线下 `/dev/video25` 可并行读取（约29fps）；`/dev/video22` 因与原120fps相机共用USB总线会报 ENOSPC，详见优化记录。
+

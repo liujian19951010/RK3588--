@@ -1065,6 +1065,90 @@ def camera_worker(cap, frame_queue, stop_event, stats):
 
 
 # ============================================================
+# 额外 USB 相机读取线程（只读帧率测试，不送 NPU 推理）
+# ============================================================
+
+def find_extra_cameras(exclude=None):
+    """按 V4L2 名称查找额外的 webcamproduct/usb-webcam 采集节点（index=0）。"""
+    exclude = set(exclude or [])
+    out = []
+    root = "/sys/class/video4linux"
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        if not name.startswith("video"):
+            continue
+        base = os.path.join(root, name)
+        try:
+            with open(os.path.join(base, "index")) as f:
+                if int(f.read().strip()) != 0:
+                    continue
+            with open(os.path.join(base, "name")) as f:
+                nm = f.read().strip()
+        except Exception:
+            continue
+        if ("webcamproduct" in nm or "usb-webcam" in nm):
+            dev = "/dev/" + name
+            if dev not in exclude and dev not in out:
+                out.append(dev)
+    return out
+
+
+def extra_cameras_worker(devices, width, height, fps, stop_event, stats):
+    """一个线程轮流读取多个额外相机，统计每路实际读取帧率。
+
+    使用和主相机相同的 MPP 硬解 + RGA 流水线（MppCamera），但不做推理/绘制。
+    打开失败的相机会被跳过，不影响主推理与其他相机。
+    """
+    cams = []
+    for dev in devices:
+        try:
+            cam = MppCamera(dev, width, height, fps=fps)
+            cams.append((dev, cam))
+            print(f"[*] 额外相机已打开: {dev} ({width}x{height} @ {fps}fps 请求)", flush=True)
+        except Exception as e:
+            print(f"[!] 额外相机打开失败 {dev}: {e}", flush=True)
+    if not cams:
+        return
+
+    counts = {dev: 0 for dev, _ in cams}
+    last_counts = dict(counts)
+    t_start = time.perf_counter()
+    last_report = t_start
+    try:
+        while not stop_event.is_set():
+            for dev, cam in cams:
+                try:
+                    ret, _frame = cam.read()
+                except Exception:
+                    ret = False
+                if ret:
+                    counts[dev] += 1
+            now = time.perf_counter()
+            if now - last_report >= LOG_INTERVAL:
+                elapsed = now - last_report
+                fps_now = {}
+                for dev, _cam in cams:
+                    fps_now[dev] = (counts[dev] - last_counts[dev]) / elapsed
+                    last_counts[dev] = counts[dev]
+                with stats["lock"]:
+                    stats["extra_cam_fps"] = fps_now
+                    stats["extra_cam_counts"] = dict(counts)
+                    stats["extra_cam_elapsed"] = now - t_start
+                msg = " | ".join(
+                    f"{os.path.basename(dev)}: {fps_now[dev]:.1f} fps" for dev, _cam in cams
+                )
+                print(f"[额外相机] {msg} (累计 {now - t_start:.0f}s)", flush=True)
+                last_report = now
+    finally:
+        for dev, cam in cams:
+            try:
+                cam.close()
+            except Exception:
+                pass
+
+
+# ============================================================
 # 绘制
 # ============================================================
 
@@ -1393,6 +1477,10 @@ def main():
                         help="HTTP MJPEG JPEG 质量 1-100 (默认70；降低可减少带宽)")
     parser.add_argument("--gil_ms", type=float, default=5.0,
                         help="Python GIL 切换间隔毫秒 (默认5.0，与原版一致；调小可降低线程间延迟)")
+    parser.add_argument("--extra_cams", default="",
+                        help="额外只读测试相机: 逗号分隔的设备如 /dev/video22,/dev/video25；auto=自动查找 webcamproduct 相机")
+    parser.add_argument("--extra_cam_fps", type=int, default=30,
+                        help="额外测试相机请求帧率 (默认30，这类相机最高30fps)")
     parser.add_argument("--mpp", action="store_true", default=True, help="使用 MPP 硬件 JPEG 解码 (默认启用)")
     parser.add_argument("--no_mpp", dest="mpp", action="store_false", help="禁用 MPP，回退到 OpenCV 软解码")
     parser.add_argument("--cores", type=int, default=3, choices=(1, 2, 3),
@@ -1507,6 +1595,17 @@ def main():
         actual_fps = cap.get(cv2.CAP_PROP_FPS)
         print(f"[*] 摄像头分辨率: {actual_w}x{actual_h} @ {actual_fps:.0f}fps (OpenCV 软解码)")
 
+    extra_cam_devs = []
+    if args.extra_cams.strip():
+        if args.extra_cams.strip().lower() == "auto":
+            extra_cam_devs = find_extra_cameras(exclude=[cam_dev])
+        else:
+            for d in args.extra_cams.split(","):
+                d = d.strip()
+                if d and d not in extra_cam_devs:
+                    extra_cam_devs.append(d)
+        print(f"[*] 额外只读测试相机: {extra_cam_devs if extra_cam_devs else '未找到/未指定'}")
+
     # 创建队列：N 个单核 NPU worker + 1 个后处理线程的实时流水线。
     # 输入队列要至少能覆盖 3 个 worker 的在途帧，否则会有 worker 饿死。
     npu_input_queue = Queue(maxsize=max(2, len(core_masks) + 1))
@@ -1525,6 +1624,7 @@ def main():
         "pre_time": 0.0,
         "npu_count": 0, "npu_time": 0.0,
         "post_count": 0, "post_time": 0.0,
+        "extra_cam_fps": {}, "extra_cam_counts": {}, "extra_cam_elapsed": 0.0,
     }
 
     # Camera thread
@@ -1534,6 +1634,16 @@ def main():
         daemon=True
     )
     camera_thread.start()
+
+    # 额外 USB 相机只读帧率测试线程（--extra_cams 开启）
+    extra_cam_thread = None
+    if extra_cam_devs:
+        extra_cam_thread = threading.Thread(
+            target=extra_cameras_worker,
+            args=(extra_cam_devs, args.width, args.height, args.extra_cam_fps, stop_event, stats),
+            daemon=True, name="extra-cams"
+        )
+        extra_cam_thread.start()
 
     # NPU threads：每核一个单核 RKNN 实例，真正并行推理
     npu_threads = []
@@ -1813,6 +1923,8 @@ def main():
             except Full: pass
 
         camera_thread.join(timeout=1.0)
+        if extra_cam_thread is not None:
+            extra_cam_thread.join(timeout=3.0)
         for t in npu_threads:
             t.join(timeout=2.0)
         for t in post_threads:
@@ -1843,6 +1955,11 @@ def main():
         print(f"平均 FPS       : {avg_fps:.2f}")
         print(f"平均 NPU       : {avg_npu_ms:.2f} ms")
         print(f"平均 POST      : {avg_post_ms:.2f} ms")
+        _extra_counts = stats.get("extra_cam_counts", {})
+        _extra_el = stats.get("extra_cam_elapsed", 0.0)
+        for _dev, _cnt in _extra_counts.items():
+            _fps = (_cnt / _extra_el) if _extra_el > 0 else 0.0
+            print(f"额外相机 {_dev}: {_cnt} 帧 / {_extra_el:.1f}s = {_fps:.2f} fps")
         print("=" * 58)
 
 

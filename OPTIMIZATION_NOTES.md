@@ -61,3 +61,17 @@ setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
 ## 备注
 - 摄像头在 12/22 凌晨重启后一直偏暗，当前白天画面有内容但照度低；实时 Det 仍为 0。
 - RTSP 选项因时间未在 v4 下专门做客户端拉流验证，默认不开；HTTP 为主要查看方式。
+
+## v5 额外相机读取线程（2026-12-22 23:03）
+- 主程序新增 `--extra_cams auto`（或 `/dev/video22,/dev/video25`）和 `--extra_cam_fps 30`：
+  一个 `extra_cameras_worker` 线程用 MppCamera 轮流读取多路额外相机，每 2 秒打印
+  `[额外相机] video25: xx.x fps`，不送 NPU 推理，也不影响主路解码。
+- 自动发现：按 sysfs name 含 `webcamproduct` 且 index=0 找采集节点，当前为 `/dev/video22`、`/dev/video25`。
+- 当前接线实测：`/dev/video25`（USB2 bus2）可与主推理并行，28.6~29.5 fps；
+  `/dev/video22`（和原相机同在 USB2 bus1）在主相机 640x480@120 运行时 `VIDIOC_STREAMON` 报
+  `[Errno 28] No space left on device`（USB 总线带宽/供电限制），被跳过且不影响主服务。
+- 把主相机停掉后两路新相机同时读：各 27.98 fps（MppCamera 640x480@30 请求）。
+- 两个新相机为 `1d6c:0103 webcamproduct`，640x480 最高 30fps；原相机为 `05a3:9230`，640x480 最高120fps。
+- 运维注意：新相机枚举后 `/dev/video25`、`/dev/video26` 曾为 root:root 600，需
+  `sudo chgrp video /dev/video25 /dev/video26 && sudo chmod 660 ...` 才能让 cat 用户打开；
+  重新插拔后如果又变 root-only，要再处理。两新相机序列号相同，不要用 by-id 区分。
