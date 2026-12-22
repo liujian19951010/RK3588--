@@ -178,6 +178,7 @@ _postprocess_candidates_func = None
 _ctypes_c_void_p = None
 _ctypes_c_int32_p = None
 _omp_set_num_threads = None
+_RKNN_INIT_LOCK = threading.Lock()
 
 
 def pin_big_cores(spec="4-7"):
@@ -814,14 +815,18 @@ def npu_worker(input_queue, output_queue, stop_event, stats, core_mask, worker_i
         pin_big_cores(stats.get("affinity", "4-7"))
     print(f"[*] 初始化 NPU worker{worker_id} (core_mask={core_mask})...")
 
-    rknn = RKNN()
+    rknn = None
     try:
-        ret = rknn.load_rknn(stats["model"])
-        if ret != 0:
-            print("[!] NPU: load_rknn failed"); return
-        ret = rknn.init_runtime(target="rk3588", core_mask=core_mask)
-        if ret != 0:
-            print("[!] NPU: init_runtime failed"); return
+        # RKNN() 内部会走 pkg_resources；多线程同时构造偶尔会报
+        # RequirementParseError。这里只把初始化串行化，推理仍完全并行。
+        with _RKNN_INIT_LOCK:
+            rknn = RKNN()
+            ret = rknn.load_rknn(stats["model"])
+            if ret != 0:
+                print("[!] NPU: load_rknn failed"); return
+            ret = rknn.init_runtime(target="rk3588", core_mask=core_mask)
+            if ret != 0:
+                print("[!] NPU: init_runtime failed"); return
         print(f"[*] NPU worker{worker_id} 就绪 (core_mask={core_mask})")
 
         while not stop_event.is_set():
@@ -854,9 +859,12 @@ def npu_worker(input_queue, output_queue, stop_event, stats, core_mask, worker_i
             except Exception as e:
                 print(f"[!] NPU inference error: {e}")
 
+    except Exception as e:
+        print(f"[!] NPU worker{worker_id} 初始化/运行异常: {e}")
     finally:
-        try: rknn.release()
-        except Exception: pass
+        if rknn is not None:
+            try: rknn.release()
+            except Exception: pass
         print(f"[*] NPU worker{worker_id} 退出")
 
 
@@ -1070,7 +1078,7 @@ def camera_worker(cap, frame_queue, stop_event, stats):
 
 def find_extra_cameras(exclude=None):
     """按 V4L2 名称查找额外的 webcamproduct/usb-webcam 采集节点（index=0）。"""
-    exclude = set(exclude or [])
+    exclude = set(os.path.realpath(p) for p in (exclude or []))
     out = []
     root = "/sys/class/video4linux"
     if not os.path.isdir(root):
@@ -1089,7 +1097,7 @@ def find_extra_cameras(exclude=None):
             continue
         if ("webcamproduct" in nm or "usb-webcam" in nm):
             dev = "/dev/" + name
-            if dev not in exclude and dev not in out:
+            if os.path.realpath(dev) not in exclude and dev not in out:
                 out.append(dev)
     return out
 
@@ -1332,6 +1340,15 @@ def find_camera():
                 usb_devs.append(name)
 
     if usb_devs:
+        # 接入多路相机后 /dev/videoN 编号会漂移，不能靠编号判断主相机。
+        # 优先选择原 120fps 相机（"HD USB Camera"）的 index=0 采集节点。
+        def _cam_key(name):
+            nm = _read_sysfs(name, "name")
+            idx = _read_sysfs(name, "index")
+            is_hd = ("HD USB Camera" in nm or "USB 2.0 Camera" in nm)
+            return (0 if (is_hd and idx == "0") else (1 if idx == "0" else 2), name)
+
+        usb_devs.sort(key=_cam_key)
         print(f"[*] 检测到 USB 摄像头节点: {', '.join('/dev/' + d for d in usb_devs)}")
         # 跳过 metadata 节点：逐个尝试取帧，第一个能出图的即 capture 节点
         for name in usb_devs:

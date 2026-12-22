@@ -75,3 +75,17 @@ setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
 - 运维注意：新相机枚举后 `/dev/video25`、`/dev/video26` 曾为 root:root 600，需
   `sudo chgrp video /dev/video25 /dev/video26 && sudo chmod 660 ...` 才能让 cat 用户打开；
   重新插拔后如果又变 root-only，要再处理。两新相机序列号相同，不要用 by-id 区分。
+
+## v5b 相机节点漂移修正（2026-12-22 23:09）
+- 重新插拔/枚举后 video 编号发生变化：原 120fps 相机变为 `/dev/video21`，
+  `/dev/video20` 变成新相机 webcamproduct；两个新相机枚举到 `/dev/video20`、`/dev/video23`
+  （都在 bus2 hub 上，原相机在 bus1）。`--cam auto` 曾错误选中 `/dev/video20`（新相机，30fps）。
+- 修复：`run_http.sh` 用稳定符号链接
+  `--cam /dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0`（当前 -> video21）；
+  `find_camera()` 自动优先 name 含 "HD USB Camera" 的 index=0 节点；
+  `find_extra_cameras()` 用 realpath 排除主相机；`RKNN()` 初始化加了 `_RKNN_INIT_LOCK`，
+  避免多线程同时构造 RKNN 时偶发 pkg_resources.RequirementParseError 导致一个 NPU worker 退出。
+- 修正后重启（PID 1385179）：主相机协商 120fps，3 个 NPU worker 就绪，推理约 77-78 fps。
+  `--extra_cams auto` 找到 `['/dev/video20', '/dev/video23']`，但两个新相机同在 bus2，
+  只能先打开 video20（约 29 fps），video23 报 `[Errno 28] No space left on device` 被跳过；
+  要同时读两路新相机需要把它们分到不同的 USB 控制器/供电 Hub。
