@@ -179,6 +179,7 @@ _ctypes_c_void_p = None
 _ctypes_c_int32_p = None
 _omp_set_num_threads = None
 _RKNN_INIT_LOCK = threading.Lock()
+_JPEG_ENC_LOCK = threading.Lock()
 
 
 def pin_big_cores(spec="4-7"):
@@ -961,7 +962,8 @@ def jpeg_worker(display_state, http_server, stop_event, http_width, http_height,
                     enc = MppJpegEncoder(w, h, quality=jpeg_quality)
                     enc_size = (w, h)
                 try:
-                    jpeg_bytes = enc.encode(out_frame)
+                    with _JPEG_ENC_LOCK:
+                        jpeg_bytes = enc.encode(out_frame)
                 except Exception:
                     jpeg_bytes = None
             if not jpeg_bytes:
@@ -1102,10 +1104,13 @@ def find_extra_cameras(exclude=None):
     return out
 
 
-def extra_cameras_worker(devices, width, height, fps, stop_event, stats):
+def extra_cameras_worker(devices, width, height, fps, stop_event, stats,
+                         http_server=None, jpeg_quality=55):
     """一个线程轮流读取多个额外相机，统计每路实际读取帧率。
 
     使用和主相机相同的 MPP 硬解 + RGA 流水线（MppCamera），但不做推理/绘制。
+    开启 HTTP 时，额外相机会在 /extra/<序号> 上推送原始 MJPEG 画面；只有
+    有客户端连接时才编码，避免空载时占用 CPU/MPP 编码资源。
     打开失败的相机会被跳过，不影响主推理与其他相机。
     """
     cams = []
@@ -1119,19 +1124,57 @@ def extra_cameras_worker(devices, width, height, fps, stop_event, stats):
     if not cams:
         return
 
+    stream_ids = {}
+    if http_server is not None:
+        for dev, _cam in cams:
+            stream_ids[dev] = http_server.add_extra_stream(dev)
+        print("[*] 额外相机 HTTP 流: " + ", ".join(
+            f"/extra/{stream_ids[dev]} ({dev})" for dev, _cam in cams), flush=True)
+
     counts = {dev: 0 for dev, _ in cams}
     last_counts = dict(counts)
+    encoders = {}
     t_start = time.perf_counter()
     last_report = t_start
     try:
         while not stop_event.is_set():
             for dev, cam in cams:
                 try:
-                    ret, _frame = cam.read()
+                    ret, frame = cam.read()
                 except Exception:
                     ret = False
+                    frame = None
                 if ret:
                     counts[dev] += 1
+                    stream_id = stream_ids.get(dev)
+                    if (http_server is not None and stream_id is not None
+                            and http_server.extra_stream_clients(stream_id) > 0):
+                        try:
+                            enc = encoders.get(dev)
+                            if enc is None and JPEG_ENC_AVAILABLE:
+                                try:
+                                    with _JPEG_ENC_LOCK:
+                                        enc = MppJpegEncoder(width, height, quality=jpeg_quality)
+                                    print(f"[*] 额外相机 JPEG 硬编码就绪: {dev}", flush=True)
+                                except Exception as e:
+                                    print(f"[!] 额外相机 MPP JPEG 初始化失败 {dev}: {e}", flush=True)
+                                    enc = False
+                                encoders[dev] = enc
+                            jpeg = None
+                            if enc:
+                                try:
+                                    with _JPEG_ENC_LOCK:
+                                        jpeg = enc.encode(frame)
+                                except Exception as e:
+                                    print(f"[!] 额外相机 MPP JPEG 编码失败 {dev}: {e}", flush=True)
+                            if not jpeg:
+                                ok, buf = cv2.imencode(
+                                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+                                jpeg = buf.tobytes() if ok else None
+                            if jpeg:
+                                http_server.publish_extra_jpeg(stream_id, jpeg)
+                        except Exception as e:
+                            print(f"[!] 额外相机 HTTP 编码失败 {dev}: {e}", flush=True)
             now = time.perf_counter()
             if now - last_report >= LOG_INTERVAL:
                 elapsed = now - last_report
@@ -1149,6 +1192,13 @@ def extra_cameras_worker(devices, width, height, fps, stop_event, stats):
                 print(f"[额外相机] {msg} (累计 {now - t_start:.0f}s)", flush=True)
                 last_report = now
     finally:
+        for enc in encoders.values():
+            if enc:
+                try:
+                    with _JPEG_ENC_LOCK:
+                        enc.close()
+                except Exception:
+                    pass
         for dev, cam in cams:
             try:
                 cam.close()
@@ -1208,13 +1258,63 @@ h2{margin:10px 16px;color:#58a6ff}
 </body></html>"""
 
 
+_MULTI_INDEX_HTML = """<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>YOLOv8 实时画面</title>
+<style>
+html,body{margin:0;background:#0d1117;color:#c9d1d9;font-family:'Segoe UI',Arial,sans-serif}
+h2{margin:10px 16px;color:#58a6ff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;padding:0 16px 16px}
+.cam{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:8px;display:flex;flex-direction:column;align-items:center}
+.cam .title{font-size:15px;color:#58a6ff;margin:2px 0 8px;word-break:break-all}
+.cam img{max-width:100%;max-height:calc(100vh - 130px);border-radius:4px;background:#000}
+</style>
+</head>
+<body>
+<h2>YOLOv8n INT8 RK3588 - 实时画面</h2>
+<div class="grid">
+  <div class="cam">
+    <div class="title">主相机 · YOLO 识别</div>
+    <img src="/stream" alt="main stream">
+  </div>
+__EXTRA_CARDS__
+</div>
+</body></html>"""
+
+
+def _render_index_html(server):
+    cards = []
+    for idx, stream in enumerate(getattr(server, "extra_streams", [])):
+        dev = stream.get("dev", "")
+        cards.append(
+            '  <div class="cam">\n'
+            f'    <div class="title">额外相机 {idx}: {dev} · 原始画面（未识别）</div>\n'
+            f'    <img src="/extra/{idx}" alt="extra stream {idx}">\n'
+            '  </div>'
+        )
+    return _MULTI_INDEX_HTML.replace("__EXTRA_CARDS__", "\n".join(cards))
+
+
 class MJPGStreamHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/" or path == "/index.html":
-            self._send_bytes(_EXPOSURE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_bytes(_render_index_html(self.server).encode("utf-8"),
+                             "text/html; charset=utf-8")
         elif path == "/stream":
             self._serve_mjpeg()
+        elif path.startswith("/extra/"):
+            try:
+                idx = int(path[len("/extra/"):].strip("/"))
+            except ValueError:
+                idx = -1
+            if 0 <= idx < len(self.server.extra_streams):
+                self._serve_extra_mjpeg(idx)
+            else:
+                self.send_response(404)
+                self.end_headers()
         elif path == "/api/state":
             self._serve_state()
         else:
@@ -1266,8 +1366,48 @@ class MJPGStreamHandler(BaseHTTPRequestHandler):
             with server.latest_cond:
                 server.stream_clients -= 1
 
+    def _serve_extra_mjpeg(self, idx):
+        """推送额外相机的原始 MJPEG 画面（不经过 YOLO 推理/绘制）。"""
+        stream = self.server.extra_streams[idx]
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        last_seq = -1
+        with stream["cond"]:
+            stream["clients"] += 1
+        try:
+            while True:
+                with stream["cond"]:
+                    if stream["seq"] == last_seq or stream["jpeg"] is None:
+                        stream["cond"].wait(timeout=1.0)
+                    frame = stream["jpeg"]
+                    seq = stream["seq"]
+                if frame is None or seq == last_seq:
+                    continue
+                last_seq = seq
+                part = (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(frame)).encode("ascii") + b"\r\n\r\n"
+                        + frame + b"\r\n")
+                self.wfile.write(part)
+                try:
+                    self.wfile.flush()
+                except Exception:
+                    pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            with stream["cond"]:
+                stream["clients"] -= 1
+
     def _serve_state(self):
-        state = {"cam": self.server.cam_dev}
+        state = {
+            "cam": self.server.cam_dev,
+            "extras": [{"index": idx, "dev": stream.get("dev", "")}
+                       for idx, stream in enumerate(self.server.extra_streams)],
+        }
         self._send_bytes(json.dumps(state).encode("utf-8"), "application/json")
 
     def log_message(self, format, *args):
@@ -1285,12 +1425,34 @@ class MJPGServer(ThreadingHTTPServer):
         self.stream_clients = 0
         self.cam_dev = cam_dev
         self.brightness = (0.0, 0.0, 0.0)
+        self.extra_streams = []
 
     def publish_jpeg(self, data):
         with self.latest_cond:
             self.latest_jpeg = data
             self.latest_seq += 1
             self.latest_cond.notify_all()
+
+    def add_extra_stream(self, dev):
+        stream = {
+            "dev": dev,
+            "jpeg": None,
+            "seq": 0,
+            "cond": threading.Condition(),
+            "clients": 0,
+        }
+        self.extra_streams.append(stream)
+        return len(self.extra_streams) - 1
+
+    def publish_extra_jpeg(self, idx, data):
+        stream = self.extra_streams[idx]
+        with stream["cond"]:
+            stream["jpeg"] = data
+            stream["seq"] += 1
+            stream["cond"].notify_all()
+
+    def extra_stream_clients(self, idx):
+        return self.extra_streams[idx]["clients"]
 
 
 # ============================================================
@@ -1496,8 +1658,8 @@ def main():
                         help="Python GIL 切换间隔毫秒 (默认5.0，与原版一致；调小可降低线程间延迟)")
     parser.add_argument("--extra_cams", default="",
                         help="额外只读测试相机: 逗号分隔的设备如 /dev/video22,/dev/video25；auto=自动查找 webcamproduct 相机")
-    parser.add_argument("--extra_cam_fps", type=int, default=30,
-                        help="额外测试相机请求帧率 (默认30，这类相机最高30fps)")
+    parser.add_argument("--extra_cam_fps", type=int, default=25,
+                        help="额外相机请求帧率 (默认25，这类相机最高30fps)")
     parser.add_argument("--mpp", action="store_true", default=True, help="使用 MPP 硬件 JPEG 解码 (默认启用)")
     parser.add_argument("--no_mpp", dest="mpp", action="store_false", help="禁用 MPP，回退到 OpenCV 软解码")
     parser.add_argument("--cores", type=int, default=3, choices=(1, 2, 3),
@@ -1644,6 +1806,15 @@ def main():
         "extra_cam_fps": {}, "extra_cam_counts": {}, "extra_cam_elapsed": 0.0,
     }
 
+    # HTTP 服务器要早于额外相机线程创建：额外相机的 /extra/<idx> 流需要
+    # 在 worker 里注册到该服务器（主相机的 jpeg_worker 稍后再启动）。
+    http_server = None
+    if args.http_port > 0:
+        http_server = MJPGServer(("0.0.0.0", args.http_port), MJPGStreamHandler, cam_dev)
+        http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        http_thread.start()
+        print(f"[*] HTTP 视频流: http://<本机IP>:{args.http_port}/")
+
     # Camera thread
     camera_thread = threading.Thread(
         target=camera_worker,
@@ -1657,7 +1828,8 @@ def main():
     if extra_cam_devs:
         extra_cam_thread = threading.Thread(
             target=extra_cameras_worker,
-            args=(extra_cam_devs, args.width, args.height, args.extra_cam_fps, stop_event, stats),
+            args=(extra_cam_devs, args.width, args.height, args.extra_cam_fps, stop_event, stats,
+                  http_server, args.jpeg_quality),
             daemon=True, name="extra-cams"
         )
         extra_cam_thread.start()
@@ -1699,13 +1871,6 @@ def main():
     if show:
         cv2.namedWindow("YOLOv8n INT8 RK3588 3Core", cv2.WINDOW_NORMAL)
         cv2.resizeWindow("YOLOv8n INT8 RK3588 3Core", actual_w, actual_h)
-
-    http_server = None
-    if args.http_port > 0:
-        http_server = MJPGServer(("0.0.0.0", args.http_port), MJPGStreamHandler, cam_dev)
-        http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-        http_thread.start()
-        print(f"[*] HTTP 视频流: http://<本机IP>:{args.http_port}/")
 
     display_state = {
         "lock": threading.Condition(),

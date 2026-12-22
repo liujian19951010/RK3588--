@@ -94,3 +94,16 @@ setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
 - 按“每路15fps分带宽”的要求把 `--extra_cam_fps` 改为 15 并重启验证。
 - 实测：`video20` 协商15fps并读到约 15.0fps；`/dev/video24` 仍然 `Errno 28 ENOSPC` 打不开。
 - 还测过 30+15、15+15、25+25 等组合，第二路全部失败。原因：该相机 descriptor 只有一个等时 alternate setting（wMaxPacketSize 0x1400=3×1024 bytes/microframe），降帧率不会降低它的 UVC 带宽预留，所以无法靠分帧率让两路共用一个 USB2 控制器。
+
+## v6 三路相机 + 额外相机 HTTP 原始流（2026-12-23 01:55）
+- 额外相机 `--extra_cam_fps` 从 15 调到 25；`run_http.sh` 默认已改 25。
+- `extra_cameras_worker` 打开成功后在 HTTP 服务器注册 `/extra/0`、`/extra/1` ...；
+  只有存在客户端连接时才把该路原始帧编码成 JPEG（MPP JPEG，失败回退
+  `cv2.imencode`）。额外相机不送 NPU 推理、不画检测框。
+- 主 `/stream` 仍为主相机 + YOLO 检测框；`/` 现在同屏显示主相机和各额外相机
+  原始画面；`/api/state` 增加 `extras` 列表。
+- 用了 `_JPEG_ENC_LOCK` 串行化 MPP JPEG 的 encode/init/close，避免主 jpeg_worker
+  和额外相机线程同时操作 MPP 编码器。
+- 当前实测（主相机在 Type-C Bus7，extra 分别在 Bus5/Bus1）：
+  `video20`、`video24` 各约 24.4–25.6 fps，主推理仍约 77–78 fps；HTTP `/extra/0`、
+  `/extra/1` 各能正常拉到 MJPEG 帧。

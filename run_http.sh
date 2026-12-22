@@ -6,5 +6,5 @@ exec env PYTHONIOENCODING=utf-8 python3 -u main.py \
   --cam /dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0 \
   --width 640 --height 480 --cam_fps 120 \
   --cores 3 --affinity_scope all --gil_ms 1 --jpeg_quality 55 \
-  --extra_cams auto --extra_cam_fps 15 \
+  --extra_cams auto --extra_cam_fps 25 \
   --no_display --http_port 8080 "$@"
