@@ -838,14 +838,14 @@ def npu_worker(input_queue, output_queue, stop_event, stats, core_mask, worker_i
             if item is None:
                 break
 
-            (fid, blob, scale, dx, dy, original_w, original_h, submit_time) = item
+            (cam_id, fid, blob, scale, dx, dy, original_w, original_h, submit_time) = item
 
             try:
                 t0 = time.perf_counter()
                 outputs = rknn.inference(inputs=[blob], data_format="nhwc")
                 t1 = time.perf_counter()
 
-                result = (fid, outputs, scale, dx, dy, original_w, original_h, submit_time, t0, t1)
+                result = (cam_id, fid, outputs, scale, dx, dy, original_w, original_h, submit_time, t0, t1)
 
                 while True:
                     try:
@@ -887,7 +887,7 @@ def postprocess_worker(output_queue, result_queue, stop_event, stats, worker_id=
         if item is None:
             break
 
-        (fid, outputs, scale, dx, dy, original_w, original_h, submit_time, t_npu_start, t_npu_end) = item
+        (cam_id, fid, outputs, scale, dx, dy, original_w, original_h, submit_time, t_npu_start, t_npu_end) = item
 
         try:
             t0 = time.perf_counter()
@@ -896,7 +896,7 @@ def postprocess_worker(output_queue, result_queue, stop_event, stats, worker_id=
 
             del outputs
 
-            result = (fid, detections, submit_time, t_npu_start, t_npu_end, t1)
+            result = (cam_id, fid, detections, submit_time, t_npu_start, t_npu_end, t1)
 
             while True:
                 try:
@@ -922,7 +922,7 @@ def postprocess_worker(output_queue, result_queue, stop_event, stats, worker_id=
 # ============================================================
 
 def jpeg_worker(display_state, http_server, stop_event, http_width, http_height,
-                jpeg_quality=70):
+                jpeg_quality=70, stream_idx=None):
     last_version = -1
     enc = None
     enc_size = None
@@ -938,11 +938,16 @@ def jpeg_worker(display_state, http_server, stop_event, http_width, http_height,
             if stop_event.is_set():
                 break
             # 没有 MJPEG 客户端时不编码：预览 H.264/无客户端场景下省掉这部分 CPU。
-            if http_server is not None and getattr(http_server, "stream_clients", 0) <= 0:
-                last_version = version
-                # 不要每个版本都醒来（70~100 次/秒），20Hz 轮询客户端即可。
-                time.sleep(0.05)
-                continue
+            if http_server is not None:
+                if stream_idx is None:
+                    clients = getattr(http_server, "stream_clients", 0)
+                else:
+                    clients = http_server.extra_stream_clients(stream_idx)
+                if clients <= 0:
+                    last_version = version
+                    # 不要每个版本都醒来（70~100 次/秒），20Hz 轮询客户端即可。
+                    time.sleep(0.05)
+                    continue
             if frame is None:
                 last_version = version
                 continue
@@ -971,7 +976,10 @@ def jpeg_worker(display_state, http_server, stop_event, http_width, http_height,
                 if ret:
                     jpeg_bytes = jpeg.tobytes()
             if jpeg_bytes and http_server is not None:
-                http_server.publish_jpeg(jpeg_bytes)
+                if stream_idx is None:
+                    http_server.publish_jpeg(jpeg_bytes)
+                else:
+                    http_server.publish_extra_jpeg(stream_idx, jpeg_bytes)
             last_version = version
         except Exception:
             time.sleep(0.010)
@@ -1035,49 +1043,6 @@ def h264_worker(display_state, rtsp_server, stop_event, http_width, http_height,
 # Camera Worker - 简化版，只负责采集
 # ============================================================
 
-def camera_worker(cap, frame_queue, stop_event, stats):
-    fid = 0
-    while not stop_event.is_set():
-        # cap.read() 内部含 V4L2 DQBUF 阻塞等待（等 VSYNC），这段是帧间隔等待
-        # 而非处理耗时，不应算进"采集处理耗时"。真实的处理耗时由 MPP 内部
-        # t_dec(硬解)/t_cvt(软转) 单独统计，见日志"采集细分"。
-        ret, frame = cap.read()
-
-        if not ret:
-            time.sleep(0.005)
-            continue
-
-        # 记录 read() 返回的真实时刻，用于主循环算 cam_fps（帧到达间隔）
-        stats["last_cap_ts"] = time.perf_counter()
-
-        stats["camera_count"] += 1
-
-        t_pre_start = time.perf_counter()
-        blob, scale, dx, dy, ow, oh = preprocess(frame)
-        t_pre_end = time.perf_counter()
-        stats["pre_time"] += (t_pre_end - t_pre_start)
-
-        item = (fid, frame, blob, scale, dx, dy, ow, oh, time.perf_counter())
-        try:
-            frame_queue.put_nowait(item)
-        except Full:
-            # 队列满时丢最旧的，保留最新帧（实时性优先，不阻塞采集）
-            try:
-                frame_queue.get_nowait()
-            except Empty:
-                pass
-            try:
-                frame_queue.put_nowait(item)
-            except Full:
-                pass
-
-        fid += 1
-
-
-# ============================================================
-# 额外 USB 相机读取线程（只读帧率测试，不送 NPU 推理）
-# ============================================================
-
 def find_extra_cameras(exclude=None):
     """按 V4L2 名称查找额外的 webcamproduct/usb-webcam 采集节点（index=0）。"""
     exclude = set(os.path.realpath(p) for p in (exclude or []))
@@ -1104,106 +1069,39 @@ def find_extra_cameras(exclude=None):
     return out
 
 
-def extra_cameras_worker(devices, width, height, fps, stop_event, stats,
-                         http_server=None, jpeg_quality=55):
-    """一个线程轮流读取多个额外相机，统计每路实际读取帧率。
+def camera_worker(cam_id, cap, cam_state, stop_event, stats):
+    """一路相机：读帧 -> 预处理 -> 放入该相机的最新待推理槽。
 
-    使用和主相机相同的 MPP 硬解 + RGA 流水线（MppCamera），但不做推理/绘制。
-    开启 HTTP 时，额外相机会在 /extra/<序号> 上推送原始 MJPEG 画面；只有
-    有客户端连接时才编码，避免空载时占用 CPU/MPP 编码资源。
-    打开失败的相机会被跳过，不影响主推理与其他相机。
+    每个相机最多保留一个待推理帧（ready=True）；主循环轮流取走各相机的
+    就绪帧送 NPU，保证 3 路相机的推理份额公平。
     """
-    cams = []
-    for dev in devices:
-        try:
-            cam = MppCamera(dev, width, height, fps=fps)
-            cams.append((dev, cam))
-            print(f"[*] 额外相机已打开: {dev} ({width}x{height} @ {fps}fps 请求)", flush=True)
-        except Exception as e:
-            print(f"[!] 额外相机打开失败 {dev}: {e}", flush=True)
-    if not cams:
-        return
+    fid = 0
+    while not stop_event.is_set():
+        with cam_state["cond"]:
+            while not stop_event.is_set() and cam_state["ready"]:
+                cam_state["cond"].wait(timeout=0.2)
+        if stop_event.is_set():
+            break
+        ret, frame = cap.read()
+        if not ret:
+            time.sleep(0.005)
+            continue
 
-    stream_ids = {}
-    if http_server is not None:
-        for dev, _cam in cams:
-            stream_ids[dev] = http_server.add_extra_stream(dev)
-        print("[*] 额外相机 HTTP 流: " + ", ".join(
-            f"/extra/{stream_ids[dev]} ({dev})" for dev, _cam in cams), flush=True)
+        t_pre_start = time.perf_counter()
+        blob, scale, dx, dy, ow, oh = preprocess(frame)
+        t_pre_end = time.perf_counter()
+        with stats["lock"]:
+            stats["camera_count"] += 1
+            stats["pre_time"] += (t_pre_end - t_pre_start)
 
-    counts = {dev: 0 for dev, _ in cams}
-    last_counts = dict(counts)
-    encoders = {}
-    t_start = time.perf_counter()
-    last_report = t_start
-    try:
-        while not stop_event.is_set():
-            for dev, cam in cams:
-                try:
-                    ret, frame = cam.read()
-                except Exception:
-                    ret = False
-                    frame = None
-                if ret:
-                    counts[dev] += 1
-                    stream_id = stream_ids.get(dev)
-                    if (http_server is not None and stream_id is not None
-                            and http_server.extra_stream_clients(stream_id) > 0):
-                        try:
-                            enc = encoders.get(dev)
-                            if enc is None and JPEG_ENC_AVAILABLE:
-                                try:
-                                    with _JPEG_ENC_LOCK:
-                                        enc = MppJpegEncoder(width, height, quality=jpeg_quality)
-                                    print(f"[*] 额外相机 JPEG 硬编码就绪: {dev}", flush=True)
-                                except Exception as e:
-                                    print(f"[!] 额外相机 MPP JPEG 初始化失败 {dev}: {e}", flush=True)
-                                    enc = False
-                                encoders[dev] = enc
-                            jpeg = None
-                            if enc:
-                                try:
-                                    with _JPEG_ENC_LOCK:
-                                        jpeg = enc.encode(frame)
-                                except Exception as e:
-                                    print(f"[!] 额外相机 MPP JPEG 编码失败 {dev}: {e}", flush=True)
-                            if not jpeg:
-                                ok, buf = cv2.imencode(
-                                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
-                                jpeg = buf.tobytes() if ok else None
-                            if jpeg:
-                                http_server.publish_extra_jpeg(stream_id, jpeg)
-                        except Exception as e:
-                            print(f"[!] 额外相机 HTTP 编码失败 {dev}: {e}", flush=True)
-            now = time.perf_counter()
-            if now - last_report >= LOG_INTERVAL:
-                elapsed = now - last_report
-                fps_now = {}
-                for dev, _cam in cams:
-                    fps_now[dev] = (counts[dev] - last_counts[dev]) / elapsed
-                    last_counts[dev] = counts[dev]
-                with stats["lock"]:
-                    stats["extra_cam_fps"] = fps_now
-                    stats["extra_cam_counts"] = dict(counts)
-                    stats["extra_cam_elapsed"] = now - t_start
-                msg = " | ".join(
-                    f"{os.path.basename(dev)}: {fps_now[dev]:.1f} fps" for dev, _cam in cams
-                )
-                print(f"[额外相机] {msg} (累计 {now - t_start:.0f}s)", flush=True)
-                last_report = now
-    finally:
-        for enc in encoders.values():
-            if enc:
-                try:
-                    with _JPEG_ENC_LOCK:
-                        enc.close()
-                except Exception:
-                    pass
-        for dev, cam in cams:
-            try:
-                cam.close()
-            except Exception:
-                pass
+        now = time.perf_counter()
+        with cam_state["cond"]:
+            cam_state["latest_item"] = (fid, frame, blob, scale, dx, dy, ow, oh, now)
+            cam_state["latest_frame"] = frame
+            cam_state["capture_ts"].append(now)
+            cam_state["ready"] = True
+            cam_state["cond"].notify_all()
+        fid += 1
 
 
 # ============================================================
@@ -1290,7 +1188,7 @@ def _render_index_html(server):
         dev = stream.get("dev", "")
         cards.append(
             '  <div class="cam">\n'
-            f'    <div class="title">额外相机 {idx}: {dev} · 原始画面（未识别）</div>\n'
+            f'    <div class="title">额外相机 {idx}: {dev} · YOLO 识别</div>\n'
             f'    <img src="/extra/{idx}" alt="extra stream {idx}">\n'
             '  </div>'
         )
@@ -1367,7 +1265,7 @@ class MJPGStreamHandler(BaseHTTPRequestHandler):
                 server.stream_clients -= 1
 
     def _serve_extra_mjpeg(self, idx):
-        """推送额外相机的原始 MJPEG 画面（不经过 YOLO 推理/绘制）。"""
+        """推送额外相机经过 YOLO 识别并绘制后的 MJPEG 画面。"""
         stream = self.server.extra_streams[idx]
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -1657,9 +1555,9 @@ def main():
     parser.add_argument("--gil_ms", type=float, default=5.0,
                         help="Python GIL 切换间隔毫秒 (默认5.0，与原版一致；调小可降低线程间延迟)")
     parser.add_argument("--extra_cams", default="",
-                        help="额外只读测试相机: 逗号分隔的设备如 /dev/video22,/dev/video25；auto=自动查找 webcamproduct 相机")
-    parser.add_argument("--extra_cam_fps", type=int, default=25,
-                        help="额外相机请求帧率 (默认25，这类相机最高30fps)")
+                        help="额外识别相机: 逗号分隔的设备如 /dev/video22,/dev/video25；auto=自动查找 webcamproduct 相机")
+    parser.add_argument("--extra_cam_fps", type=int, default=30,
+                        help="额外识别相机的采集请求帧率 (默认30，这类相机最高30fps)")
     parser.add_argument("--mpp", action="store_true", default=True, help="使用 MPP 硬件 JPEG 解码 (默认启用)")
     parser.add_argument("--no_mpp", dest="mpp", action="store_false", help="禁用 MPP，回退到 OpenCV 软解码")
     parser.add_argument("--cores", type=int, default=3, choices=(1, 2, 3),
@@ -1783,14 +1681,23 @@ def main():
                 d = d.strip()
                 if d and d not in extra_cam_devs:
                     extra_cam_devs.append(d)
-        print(f"[*] 额外只读测试相机: {extra_cam_devs if extra_cam_devs else '未找到/未指定'}")
+        print(f"[*] 额外识别相机: {extra_cam_devs if extra_cam_devs else '未找到/未指定'}")
 
-    # 创建队列：N 个单核 NPU worker + 1 个后处理线程的实时流水线。
-    # 输入队列要至少能覆盖 3 个 worker 的在途帧，否则会有 worker 饿死。
-    npu_input_queue = Queue(maxsize=max(2, len(core_masks) + 1))
-    npu_output_queue = Queue(maxsize=1)  # 只留 1 帧，避免后处理积压抬高延迟
-    result_queue = Queue(maxsize=1)
-    camera_queue = Queue(maxsize=1)
+    # 打开额外相机（每路在下方有自己的读线程，与主相机共用同一组 NPU worker）
+    extra_caps = []
+    for dev in extra_cam_devs:
+        try:
+            ecam = MppCamera(dev, args.width, args.height, fps=args.extra_cam_fps)
+            extra_caps.append((dev, ecam))
+            print(f"[*] 额外相机已打开: {dev} ({args.width}x{args.height} @ {args.extra_cam_fps}fps 请求, YOLO识别)", flush=True)
+        except Exception as e:
+            print(f"[!] 额外相机打开失败 {dev}: {e}", flush=True)
+
+    # 所有相机共用同一组单核 RKNN worker。输入队列比相机数大，便于 round-robin
+    # 时保持 3 个 NPU 核都在工作；输出/结果队列放大，不能用丢弃其它相机结果的方式降压。
+    npu_input_queue = Queue(maxsize=max(8, len(core_masks) + 5))
+    npu_output_queue = Queue(maxsize=32)
+    result_queue = Queue(maxsize=64)
     stop_event = threading.Event()
 
     stats = {
@@ -1803,36 +1710,66 @@ def main():
         "pre_time": 0.0,
         "npu_count": 0, "npu_time": 0.0,
         "post_count": 0, "post_time": 0.0,
-        "extra_cam_fps": {}, "extra_cam_counts": {}, "extra_cam_elapsed": 0.0,
     }
 
-    # HTTP 服务器要早于额外相机线程创建：额外相机的 /extra/<idx> 流需要
-    # 在 worker 里注册到该服务器（主相机的 jpeg_worker 稍后再启动）。
+    # 每路相机一个状态：latest_item(加锁)/ready 供主循环 round-robin 取走推理；
+    # display_state 是该路自己的“标注帧”供 jpeg_worker 单独编码推流。
+    camera_defs = [(cam_dev, cap, "主相机")]
+    for dev, ecam in extra_caps:
+        camera_defs.append((dev, ecam, "额外相机"))
+    camera_states = []
+    for cam_id, (dev, ccap, kind) in enumerate(camera_defs):
+        camera_states.append({
+            "id": cam_id,
+            "dev": dev,
+            "short": os.path.basename(os.path.realpath(dev)),
+            "kind": kind,
+            "cap": ccap,
+            "cond": threading.Condition(),
+            "ready": False,
+            "inflight": 0,
+            "latest_item": None,
+            "latest_frame": None,
+            "latest_detections": [],
+            "last_result_fid": -1,
+            "infer_ts": collections.deque(maxlen=600),
+            "capture_ts": collections.deque(maxlen=600),
+            "results": 0,
+            "latency_ms": 0.0,
+            "npu_ms": 0.0,
+            "post_ms": 0.0,
+            "display_state": {
+                "lock": threading.Condition(),
+                "version": 0,
+                "frame": None,
+            },
+            "stream_idx": None,
+        })
+    display_state = camera_states[0]["display_state"]
+    print(f"[*] 识别相机总数: {len(camera_states)} (" + ", ".join(
+        f"cam{st['id']}={st['short']}" for st in camera_states) + ")", flush=True)
+
+    # HTTP 服务器：主相机继续走现有 /stream（带识别框）；额外相机使用 /extra/0、/extra/1……。
+    # 这 3 路现在都来自同一个 YOLO 推理队列，所以都是“识别后的标注画面”。
     http_server = None
     if args.http_port > 0:
         http_server = MJPGServer(("0.0.0.0", args.http_port), MJPGStreamHandler, cam_dev)
         http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         http_thread.start()
+        for st in camera_states[1:]:
+            st["stream_idx"] = http_server.add_extra_stream(st["dev"])
         print(f"[*] HTTP 视频流: http://<本机IP>:{args.http_port}/")
 
-    # Camera thread
-    camera_thread = threading.Thread(
-        target=camera_worker,
-        args=(cap, camera_queue, stop_event, stats),
-        daemon=True
-    )
-    camera_thread.start()
-
-    # 额外 USB 相机只读帧率测试线程（--extra_cams 开启）
-    extra_cam_thread = None
-    if extra_cam_devs:
-        extra_cam_thread = threading.Thread(
-            target=extra_cameras_worker,
-            args=(extra_cam_devs, args.width, args.height, args.extra_cam_fps, stop_event, stats,
-                  http_server, args.jpeg_quality),
-            daemon=True, name="extra-cams"
+    # 每路相机独立读线程：读取→预处理→等待主循环 round-robin 派发。
+    camera_threads = []
+    for st in camera_states:
+        t = threading.Thread(
+            target=camera_worker,
+            args=(st["id"], st["cap"], st, stop_event, stats),
+            daemon=True, name=f"cam-{st['id']}"
         )
-        extra_cam_thread.start()
+        t.start()
+        camera_threads.append(t)
 
     # NPU threads：每核一个单核 RKNN 实例，真正并行推理
     npu_threads = []
@@ -1872,23 +1809,20 @@ def main():
         cv2.namedWindow("YOLOv8n INT8 RK3588 3Core", cv2.WINDOW_NORMAL)
         cv2.resizeWindow("YOLOv8n INT8 RK3588 3Core", actual_w, actual_h)
 
-    display_state = {
-        "lock": threading.Condition(),
-        "version": 0,
-        "frame": None,
-    }
-
-    jpeg_thread = None
+    # 每路一个 jpeg_worker：主相机 stream_idx=None→/stream，额外相机→/extra/<idx>。
+    jpeg_threads = []
     if http_server is not None:
-        jpeg_thread = threading.Thread(
-            target=jpeg_worker,
-            args=(display_state, http_server, stop_event, args.http_width, args.http_height,
-                  args.jpeg_quality),
-            daemon=True
-        )
-        jpeg_thread.start()
+        for st in camera_states:
+            t = threading.Thread(
+                target=jpeg_worker,
+                args=(st["display_state"], http_server, stop_event,
+                      args.http_width, args.http_height, args.jpeg_quality, st["stream_idx"]),
+                daemon=True, name=f"jpeg-{st['id']}"
+            )
+            t.start()
+            jpeg_threads.append(t)
 
-    # RTSP 推流（MPP H264 硬编码）
+    # RTSP 推流（MPP H264 硬编码）只推主相机，保持原行为
     rtsp_server = None
     h264_thread = None
     if args.rtsp_port > 0:
@@ -1910,77 +1844,100 @@ def main():
             print(f"[*] RTSP 推流: rtsp://<本机IP>:{args.rtsp_port}/stream "
                   f"({args.rtsp_bitrate}kbps, H264 硬编码)")
 
-    latest_frame = None
-    latest_detections = []
-    last_submitted_fid = -1
     total_results = 0
     start_time = time.perf_counter()
     last_log = start_time
-    latency_ms = 0.0
-    npu_ms = 0.0
-    post_ms = 0.0
-    frame_updated = False
-    last_display_ts = 0.0
-
-    # 修复帧率计算：使用滑动窗口（maxlen 不能小于窗口内的最大事件数，
-    # 原来 maxlen=60 会把 >60fps 的显示值错误地截到 60）。
-    INFER_FPS_WINDOW = collections.deque(maxlen=600)
-    CAM_FPS_WINDOW = collections.deque(maxlen=600)
-
+    next_dispatch_cam = 0
     prev_idle, prev_total = read_cpu_usage()
+
+    def _purge_window(win, now_ts):
+        cutoff = now_ts - 1.0
+        while win and win[0] < cutoff:
+            win.popleft()
 
     try:
         while True:
-            got_new = False
-            try:
-                while True:
-                    item = camera_queue.get_nowait()
-                    fid, frame, blob, scale, dx, dy, ow, oh, capture_time = item
-                    latest_frame = frame
-                    got_new = True
-                    frame_updated = True
-                    
-                    # 记录摄像头帧到达时间
-                    CAM_FPS_WINDOW.append(time.perf_counter())
-            except Empty:
-                pass
+            did_work = False
+            ncam = len(camera_states)
 
-            if latest_frame is None:
-                time.sleep(0.002)
-                continue
-
-            if got_new and fid != last_submitted_fid:
+            # ---- 1) 公平派发：每轮每路最多取一帧，轮流送 NPU ----
+            for _ in range(ncam):
+                st = camera_states[next_dispatch_cam]
+                with st["cond"]:
+                    if (st["inflight"] >= 2 or not st["ready"]
+                            or st["latest_item"] is None):
+                        next_dispatch_cam = (next_dispatch_cam + 1) % ncam
+                        continue
+                    item = st["latest_item"]
+                fid, frame, blob, scale, dx, dy, ow, oh, capture_time = item
                 submit_time = time.perf_counter()
-                item = (fid, blob, scale, dx, dy, ow, oh, submit_time)
-
                 try:
-                    npu_input_queue.put_nowait(item)
+                    npu_input_queue.put_nowait(
+                        (st["id"], fid, blob, scale, dx, dy, ow, oh, submit_time))
                 except Full:
-                    try: npu_input_queue.get_nowait()
-                    except Empty: pass
-                    try: npu_input_queue.put_nowait(item)
-                    except Full: pass
-                last_submitted_fid = fid
+                    # 队列满：保留 ready，别丢弃已经预处理好的帧
+                    break
+                with st["cond"]:
+                    st["ready"] = False
+                    st["latest_item"] = None
+                    st["inflight"] += 1
+                    st["cond"].notify_all()
+                did_work = True
+                next_dispatch_cam = (next_dispatch_cam + 1) % ncam
 
-            new_result = False
+            # ---- 2) 结果按 cam_id 路由到各自相机状态 ----
+            new_result_cams = set()
             try:
                 while True:
                     result = result_queue.get_nowait()
-                    (result_fid, detections, submit_time, npu_start, npu_end, post_end) = result
-                    latest_detections = detections
+                    (cam_id, result_fid, detections, submit_time,
+                     npu_start, npu_end, post_end) = result
+                    st = camera_states[cam_id]
                     total_results += 1
-                    npu_ms = (npu_end - npu_start) * 1000.0
-                    post_ms = (post_end - npu_end) * 1000.0
-                    latency_ms = (post_end - submit_time) * 1000.0
-                    frame_updated = True
-                    new_result = True
-
-                    # 记录推理完成时间戳用于 FPS 计算
-                    INFER_FPS_WINDOW.append(post_end)
+                    if st["inflight"] > 0:
+                        st["inflight"] -= 1
+                    # 多 worker 可能乱序完成：只接受 fid 不倒退的结果，避免旧框覆盖新框
+                    if result_fid >= st["last_result_fid"]:
+                        st["last_result_fid"] = result_fid
+                        st["latest_detections"] = detections
+                        st["npu_ms"] = (npu_end - npu_start) * 1000.0
+                        st["post_ms"] = (post_end - npu_end) * 1000.0
+                        st["latency_ms"] = (post_end - submit_time) * 1000.0
+                        st["results"] += 1
+                        st["infer_ts"].append(post_end)
+                        new_result_cams.add(cam_id)
+                        did_work = True
             except Empty:
                 pass
 
             now = time.perf_counter()
+
+            # ---- 3) 只为有新结果的相机绘制/发布标注帧 ----
+            for cam_id in new_result_cams:
+                st = camera_states[cam_id]
+                with st["cond"]:
+                    frame = st["latest_frame"]
+                    detections = st["latest_detections"]
+                if frame is None:
+                    continue
+                _purge_window(st["infer_ts"], now)
+                _purge_window(st["capture_ts"], now)
+                disp_infer_fps = len(st["infer_ts"])
+                disp_cam_fps = len(st["capture_ts"])
+                disp_frame = draw(frame.copy(), detections, disp_infer_fps,
+                                  st["latency_ms"], st["npu_ms"], st["post_ms"], disp_cam_fps)
+                ds = st["display_state"]
+                with ds["lock"]:
+                    ds["frame"] = disp_frame
+                    ds["version"] += 1
+                    ds["lock"].notify_all()
+                if show and st["id"] == 0:
+                    cv2.imshow("YOLOv8n INT8 RK3588 3Core", disp_frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        raise KeyboardInterrupt
+
+            # ---- 4) 周期日志 ----
             if now - last_log >= LOG_INTERVAL:
                 elapsed = now - start_time
                 avg_fps = total_results / elapsed if elapsed > 0 else 0
@@ -1988,17 +1945,16 @@ def main():
                 avg_post_ms = (stats["post_time"] / stats["post_count"] * 1000.0) if stats["post_count"] > 0 else 0.0
                 avg_pre_ms = (stats["pre_time"] / stats["camera_count"] * 1000.0) if stats["camera_count"] > 0 else 0.0
 
-                # 计算真实推理 FPS（最近 1 秒内的结果数）
-                cutoff_infer = now - 1.0
-                while INFER_FPS_WINDOW and INFER_FPS_WINDOW[0] < cutoff_infer:
-                    INFER_FPS_WINDOW.popleft()
-                infer_fps = len(INFER_FPS_WINDOW)
-
-                # 计算摄像头采集 FPS
-                cutoff_cam = now - 1.0
-                while CAM_FPS_WINDOW and CAM_FPS_WINDOW[0] < cutoff_cam:
-                    CAM_FPS_WINDOW.popleft()
-                cam_fps = len(CAM_FPS_WINDOW)
+                total_recent = 0
+                total_capture = 0
+                per_cam = []
+                for st in camera_states:
+                    _purge_window(st["infer_ts"], now)
+                    _purge_window(st["capture_ts"], now)
+                    n_inf = len(st["infer_ts"])
+                    total_recent += n_inf
+                    total_capture += len(st["capture_ts"])
+                    per_cam.append((st, n_inf))
 
                 cpu_str = "--"
                 cur_idle, cur_total = read_cpu_usage()
@@ -2011,13 +1967,15 @@ def main():
 
                 npu_load = read_npu_load()
                 npu_str = "/".join(f"{x}%" for x in npu_load) if npu_load else "--"
-
                 gpu_load, _ = read_gpu_load()
                 gpu_str = f"{gpu_load}%" if gpu_load is not None else "--"
-
+                avg_latency_ms = sum(st["latency_ms"] for st in camera_states) / max(1, ncam)
+                det_total = sum(len(st["latest_detections"]) for st in camera_states)
                 dec_mode = "MPP" if stats["use_mpp"] else "CV"
-                print(f"[FPS] 推理:{infer_fps:.1f} 采集:{cam_fps:.0f} 平均:{avg_fps:.1f} "
-                      f"Latency:{latency_ms:.1f}ms Det:{len(latest_detections)} [{dec_mode}]")
+                print(f"[FPS] 推理:{total_recent:.1f} 采集:{total_capture:.0f} 平均:{avg_fps:.1f} "
+                      f"Latency:{avg_latency_ms:.1f}ms Det:{det_total} [{dec_mode}]")
+                print("       分路FPS(1s): " + " ".join(
+                    f"cam{st['id']}[{st['short']}]:{n_inf:.1f}" for st, n_inf in per_cam))
                 print(f"       耗时: 预处理:{avg_pre_ms:.1f}ms "
                       f"NPU:{avg_npu_ms:.1f}ms POST:{avg_post_ms:.1f}ms")
                 try:
@@ -2025,7 +1983,7 @@ def main():
                         _dq = cap.reader.t_dq / cap.reader.n_read * 1000.0
                         _dec = cap.decoder.t_dec / max(1, cap.decoder.n_dec) * 1000.0
                         _cvt = cap.decoder.t_cvt / max(1, cap.decoder.n_dec) * 1000.0
-                        print(f"       采集细分: 等帧(等待):{_dq:.1f}ms "
+                        print(f"       主相机采集细分: 等帧(等待):{_dq:.1f}ms "
                               f"MPP硬解:{_dec:.1f}ms YUV转BGR:{_cvt:.1f}ms")
                 except Exception:
                     pass
@@ -2043,41 +2001,7 @@ def main():
                 print(f"       资源: CPU:{cpu_str}  NPU:{npu_str}  GPU:{gpu_str}  温度:{temp_str}")
                 last_log = now
 
-            # 只在新推理结果到达时绘制（约 60fps）；结果长时间没来时以 10fps
-            # 刷新原始预览。旧实现每次摄像头新帧都重绘，做了不少无用功。
-            display_due = new_result or (now - last_display_ts >= 0.1)
-            if display_due and (show or http_server is not None or rtsp_server is not None):
-                display_frame = latest_frame.copy()
-                
-                # 计算当前显示用的 FPS
-                cutoff_infer = now - 1.0
-                while INFER_FPS_WINDOW and INFER_FPS_WINDOW[0] < cutoff_infer:
-                    INFER_FPS_WINDOW.popleft()
-                disp_infer_fps = len(INFER_FPS_WINDOW)
-                
-                cutoff_cam = now - 1.0
-                while CAM_FPS_WINDOW and CAM_FPS_WINDOW[0] < cutoff_cam:
-                    CAM_FPS_WINDOW.popleft()
-                disp_cam_fps = len(CAM_FPS_WINDOW)
-                
-                display_frame = draw(display_frame, latest_detections, 
-                                     disp_infer_fps, latency_ms, npu_ms, post_ms, disp_cam_fps)
-
-                with display_state["lock"]:
-                    display_state["frame"] = display_frame
-                    display_state["version"] += 1
-                    display_state["lock"].notify_all()
-                last_display_ts = now
-
-                if show:
-                    cv2.imshow("YOLOv8n INT8 RK3588 3Core", display_frame)
-                    key = cv2.waitKey(1) & 0xFF
-                    if key == ord("q"):
-                        break
-
-            if frame_updated:
-                frame_updated = False
-            else:
+            if not did_work:
                 time.sleep(0.002)
 
     except KeyboardInterrupt:
@@ -2086,27 +2010,34 @@ def main():
     finally:
         print("\n[*] 正在退出...")
         stop_event.set()
-        try:
-            with display_state["lock"]:
-                display_state["lock"].notify_all()
-        except Exception:
-            pass
-        try:
-            if use_mpp:
-                cap.close()
-            else:
-                cap.release()
-        except Exception:
-            pass
-        try: npu_input_queue.put_nowait(None)
-        except Full: pass
+        for st in camera_states:
+            try:
+                with st["cond"]:
+                    st["cond"].notify_all()
+                ds = st["display_state"]
+                with ds["lock"]:
+                    ds["lock"].notify_all()
+            except Exception:
+                pass
+        for st in camera_states:
+            try:
+                if st["id"] == 0 and not use_mpp:
+                    st["cap"].release()
+                else:
+                    st["cap"].close()
+            except Exception:
+                pass
+        for _ in core_masks:
+            try: npu_input_queue.put_nowait(None)
+            except Full: pass
         for _ in range(post_workers):
             try: npu_output_queue.put_nowait(None)
             except Full: pass
 
-        camera_thread.join(timeout=1.0)
-        if extra_cam_thread is not None:
-            extra_cam_thread.join(timeout=3.0)
+        for t in camera_threads:
+            t.join(timeout=2.0)
+        for t in jpeg_threads:
+            t.join(timeout=2.0)
         for t in npu_threads:
             t.join(timeout=2.0)
         for t in post_threads:
@@ -2137,11 +2068,9 @@ def main():
         print(f"平均 FPS       : {avg_fps:.2f}")
         print(f"平均 NPU       : {avg_npu_ms:.2f} ms")
         print(f"平均 POST      : {avg_post_ms:.2f} ms")
-        _extra_counts = stats.get("extra_cam_counts", {})
-        _extra_el = stats.get("extra_cam_elapsed", 0.0)
-        for _dev, _cnt in _extra_counts.items():
-            _fps = (_cnt / _extra_el) if _extra_el > 0 else 0.0
-            print(f"额外相机 {_dev}: {_cnt} 帧 / {_extra_el:.1f}s = {_fps:.2f} fps")
+        for st in camera_states:
+            cam_fps_avg = (st["results"] / elapsed) if elapsed > 0 else 0.0
+            print(f"cam{st['id']} {st['dev']}: {st['results']} 帧 / {elapsed:.1f}s = {cam_fps_avg:.2f} fps")
         print("=" * 58)
 
 

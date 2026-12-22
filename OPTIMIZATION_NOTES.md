@@ -107,3 +107,19 @@ setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
 - 当前实测（主相机在 Type-C Bus7，extra 分别在 Bus5/Bus1）：
   `video20`、`video24` 各约 24.4–25.6 fps，主推理仍约 77–78 fps；HTTP `/extra/0`、
   `/extra/1` 各能正常拉到 MJPEG 帧。
+
+## v7 三路相机全部 YOLO 识别（2026-12-23 02:10，取代 v6 的“额外只读原始流”）
+- 主相机 + 两路额外相机共用同一组 3 个单核 RKNN worker，不再有“只读不识别”的额外相机线程。
+- 每个相机一个独立读线程 `camera_worker(cam_id, cap, state, ...)`：读取 → preprocess →
+  写入该相机自己的 `ready/latest_item` 槽（带 Condition）。主循环 round-robin 轮流取
+  各路就绪帧送 `npu_input_queue`；每路最多 2 帧在途（`inflight < 2`），避免主相机因
+  120fps 读得快而把两路 25/30fps 的额外相机挤没。
+- `npu_worker` / `postprocess_worker` / result_queue 的元组都带 `cam_id`；结果按相机
+  路由到各自的 `latest_frame/latest_detections`。输出/结果队列放大，避免旧实现的
+  “满队列丢最旧”丢掉其它相机结果。结果 fid 不倒退才覆盖，避免乱序旧框闪烁。
+- 每路有自己的 `display_state` 和 `jpeg_worker`：主相机 `/stream`、额外相机
+  `/extra/0`、`/extra/1`；`/` 同屏三路。现在三路都经过 `draw()` 带检测框/FPS。
+  `_JPEG_ENC_LOCK` 串行化 MPP JPEG init/encode/close。
+- 额外相机请求帧率调为 30（否则共享 NPU 下只能到 ~21–24fps）。
+- 实测（3 路，480 模型）：总推理约 85–95 fps；主相机约 30–41 fps，两路额外约 26–28 fps；
+  日志同时打印 `分路FPS(1s)`。HTTP 三路 MJPEG 帧数/内容已验证正常。

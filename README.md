@@ -92,21 +92,23 @@ Rockchip MPP (`librockchip_mpp.so`)、`librga` (`rga/im2d.h`)、gcc。
 
 - 480/416 模型由 RKNN Model Zoo 官方 `yolov8n.onnx` 改输入尺寸后使用 `coco_subset_20` 量化得到。
 - 详细优化过程、基准数据和性能取舍见 [OPTIMIZATION_NOTES.md](OPTIMIZATION_NOTES.md)。
-## 额外 USB 相机读取 + HTTP 原始流
+## 三路相机共享 YOLO 推理 + 每路独立 HTTP 标注流
 
-主程序支持 `--extra_cams auto` / `--extra_cam_fps 25`：额外相机用独立线程通过
-MppCamera 读取（640x480），**不做 YOLO 推理/绘制**，并每 2 秒打印
-`[额外相机]` 帧率。`run_http.sh` 默认 `--extra_cams auto --extra_cam_fps 25`。
+主程序支持 `--extra_cams auto --extra_cam_fps 30`：**主相机 + 额外相机全部进入同一个
+YOLO 推理队列**。每路相机有独立读线程（读取 → 预处理 → ready 槽），主循环
+round-robin 轮流把各路的就绪帧送 NPU（每路最多 2 帧在途），推理结果按 `cam_id`
+路由回对应相机；每路用同一套 `draw()` 画检测框/FPS，再各自经 jpeg_worker 推流。
 
 HTTP（默认 8080）：
 
 - `/stream`：主相机 + YOLO 检测框（原功能不变）
-- `/extra/0`、`/extra/1` …：额外相机的原始 MJPEG 画面（无检测框）
-- `/`：同时显示主识别画面 + 各额外相机原始画面
+- `/extra/0`、`/extra/1` …：额外相机 + YOLO 检测框
+- `/`：同时显示主相机和所有额外相机的识别画面
 - `/api/state`：返回 `cam` 与 `extras` 列表（序号/设备）
 
-额外相机流只在有 HTTP 客户端连接时才编码（MPP JPEG，失败回退 OpenCV），
-没有客户端时只读帧统计，不占用编码资源。
+实测（3 路相机、480 模型、3 个单核 worker）：总推理约 **85–95 fps**；
+主相机约 **30–41 fps**，两路额外相机各约 **26–28 fps**。JPEG 只在对应流有
+HTTP 客户端连接时编码（MPP JPEG，失败回退 OpenCV）。
 
 
 注：多相机时 /dev/videoN 编号会漂移，run_http.sh 已把主相机固定为原 HD USB Camera 的 by-id 符号链接，不会误用新相机。
