@@ -89,3 +89,8 @@ setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
   `--extra_cams auto` 找到 `['/dev/video20', '/dev/video23']`，但两个新相机同在 bus2，
   只能先打开 video20（约 29 fps），video23 报 `[Errno 28] No space left on device` 被跳过；
   要同时读两路新相机需要把它们分到不同的 USB 控制器/供电 Hub。
+
+## v5c 额外相机 15fps 尝试（2026-12-22 23:27）
+- 按“每路15fps分带宽”的要求把 `--extra_cam_fps` 改为 15 并重启验证。
+- 实测：`video20` 协商15fps并读到约 15.0fps；`/dev/video24` 仍然 `Errno 28 ENOSPC` 打不开。
+- 还测过 30+15、15+15、25+25 等组合，第二路全部失败。原因：该相机 descriptor 只有一个等时 alternate setting（wMaxPacketSize 0x1400=3×1024 bytes/microframe），降帧率不会降低它的 UVC 带宽预留，所以无法靠分帧率让两路共用一个 USB2 控制器。
