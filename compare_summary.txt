@@ -1,0 +1,114 @@
+
+YOLOv8n RKNN INT8 vs Hybrid
+============================
+
+Model A:
+/home/cat/系统简介/yolov8n_int8_official.rknn
+
+Model B:
+/home/cat/系统简介/yolov8n_int8_hybrid.rknn
+
+Target:
+rk3588
+
+Input:
+640x640
+
+COCO128:
+/home/cat/系统简介/coco128
+
+Images:
+128
+
+Success:
+128
+
+Failed:
+0
+
+
+[Cosine Similarity]
+
+Mean:
+1.00000000
+
+Min:
+0.99999988
+
+Max:
+1.00000012
+
+Std:
+0.00000007
+
+>0.999:
+100.00%
+
+>0.990:
+100.00%
+
+<0.950:
+0.00%
+
+
+[Detection]
+
+Mean B-A:
++0.0000
+
+Median B-A:
++0.0
+
+Min B-A:
++0
+
+Max B-A:
++0
+
+
+[Confidence]
+
+A:
+0.552588
+
+B:
+0.552588
+
+B-A:
++0.000000
+
+
+[Performance]
+
+Preprocess:
+12.24 ms
+
+A inference:
+76.87 ms
+
+A FPS:
+13.009
+
+B inference:
+95.74 ms
+
+B FPS:
+10.445
+
+A postprocess:
+22.87 ms
+
+B postprocess:
+14.34 ms
+
+Pipeline FPS:
+4.470
+
+B/A inference time ratio:
+0.802867
+
+
+[Conclusion]
+
+Mean cosine similarity:
+1.00000000

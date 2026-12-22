@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.log
+*.bak*
+backups*/
+coco128/
+rknn_model_zoo/
+rknn_model_zoo.zip
+*.zip
+MobaXterm.ini
+tigervnc*
+系统介绍/
+__pycache__/
+.DS_Store

@@ -1,0 +1,63 @@
+# YOLOv8n RK3588 USB 相机推理 + HTTP 查看：帧率优化记录 (2026-12-22)
+
+## 最终结果（640x480 USB MJPG，yolov8n_int8_480.rknn @480x480）
+
+| 指标 | 最初版本 | v3 (640) | 最终 v4 (480) |
+|---|---:|---:|---:|
+| 推理平均 FPS (短测) | ~35.8 | 62.8~63.8 | **79.0** |
+| HTTP MJPEG FPS | ~31.5 | 47~58 | **约 68~72** (q55: 577帧/8.00s=72.1；启动后另测 542帧/8.00s=67.7) |
+| POST 后处理 | ~19 ms | ~8.2 | **~3.9 ms** |
+| NPU 单次调用（三路并发） | 27.8ms (单实例) | ~44ms | ~25ms |
+| JPEG 平均字节 | ~44 KB(31fps时) | ~30KB | **~29 KB (q55, 原 q70 约35.5KB，-18%)** |
+
+精度抽检（本项目原后处理 + coco128 128 张，简易 VOC AP@0.5 评估，仅作相对比较）：
+- 640: 0.2239
+- **480: 0.2194（相对 -2.0%）← 部署选用**
+- 416: 0.2032（相对 -9.2%）
+480 的精度损失很小、收益明显；416 已经撞到摄像头/流水线瓶颈，帧率不如 480。
+
+## v4 新增改动（2026-12-22 下午）
+
+1. **后处理进一步移入 C**：`dfl.c` 新增 `postprocess_candidates()`，一次 C 调用处理
+   3 个尺度 9 个输出：类内 max + objectness 早筛 + DFL + 紧凑候选输出。
+   Python 不再分配/拷贝/mask 8400×4 等大数组，只做 TopK / OpenCV NMS / 坐标反算。
+   结果与原 v3 在 24 张图片上 24/24 完全一致（43 个框），POST 8.2→3.9ms。
+2. **480x480 模型**：从 RKNN zoo 官方 yolov8n.onnx 改变输入尺寸为 480 后重新做
+   i8 量化（数据集 rknn_model_zoo/datasets/COCO/coco_subset_20.txt），
+   产出 `yolov8n_int8_480.rknn`；同样方法产出了 `yolov8n_int8_416.rknn`（未采用）。
+   新增 `--input_size` 参数并动态构建 GRID_CACHE / _NUM_ANCHORS。
+   preprocess 的缩放改为仅 >2x 才用 INTER_AREA。
+3. **`--gil_ms`**：`sys.setswitchinterval()`，设为 1ms（默认 5ms）；480 下短测 77.0→79.0fps。
+4. **HTTP 码率**：新增 `--jpeg_quality`；最终用 55（原70），单帧体积约降18%，
+   HTTP 约72fps（480 pipeline 下）。
+5. **NPU worker 独立大核试验（未采用）**：实现了 `--affinity_scope dedicated`
+   （worker0/1/2 分别独占 CPU4/5/6，其余线程只能用其他核）。
+   实测显著变慢：640 时 63.5→53.4 fps；480 时 79→33.6 fps。
+   说明把这套 Python 流水线的其它线程赶到小核后，GIL/调度/输入供给的损失远大于
+   独占大核带来的收益。因此默认仍用 `--affinity_scope all`（所有线程绑 CPU4-7）。
+   代码保留该选项供实验，但推荐不要用。
+6. 保留 `--rtsp_port 8554 --rtsp_bitrate 2000` 的 H264 硬编码 RTSP 推流选项（可选，
+   默认未启用；HTTP 端通过降低 JPEG 质量/可选 --http_width/--http_height 控制码率）。
+
+## 最早一轮 v3 的改动（仍然生效）
+- 3 个单核 RKNN 实例并行（--cores 3），避免单个三核实例吞吐低。
+- DFL 置信度早筛 decode_scale_filtered（已被 candidate C 路径直接覆盖）。
+- HTTP MJPEG 去掉每帧 30ms 固定 sleep，改 Condition 新帧推送；无客户端不编码。
+- 显示/编码事件驱动，仅新推理结果时重绘；FPS 窗口 maxlen 60→600。
+- 修复系统问题：`/etc/update-motd.d/10-help-text` 原来每次 SSH 登录 source
+  `/etc/init.d/boot_init.sh`，会 down/up eth0/eth1 + 改MAC，导致SSH登录时断网/失联。
+  已改为无副作用；原文件备份 `/home/cat/backup_10-help-text.before_dsh_20261222`。
+
+## 使用
+```bash
+cd ~/系统简介
+./run_http.sh   # 默认: 480模型, cores=3, affinity_scope=all, gil_ms=1, jpeg_quality=55, HTTP 8080
+# 后台:
+setsid -f bash run_http.sh > /tmp/yolo_live.log 2>&1 < /dev/null
+```
+想回到 640 原精度：`./run_http.sh --model yolov8n_int8_official.rknn --input_size 640`。
+改源码后运行 `./build_dfl.sh` 重新编译 dfl_core.so。
+
+## 备注
+- 摄像头在 12/22 凌晨重启后一直偏暗，当前白天画面有内容但照度低；实时 Det 仍为 0。
+- RTSP 选项因时间未在 v4 下专门做客户端拉流验证，默认不开；HTTP 为主要查看方式。
